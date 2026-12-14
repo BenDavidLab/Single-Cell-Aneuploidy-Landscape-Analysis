@@ -1,0 +1,12 @@
+suppressPackageStartupMessages({library(Matrix); library(SeuratObject)})
+e <- new.env(); load("/lscratch/38018755/dl_copykat/copykat-256de33dfc1b80a1a0ac9e098c5557f95a4e0d53/data/sysdata.rda", envir=e)
+for (n in ls(e)) { o <- get(n, e); cat(n, class(o), if (!is.null(dim(o))) dim(o) else length(o), "\n") }
+write.csv(e$DNA.hg20, "ref/DNA_hg20.csv", row.names=FALSE)
+write.csv(e$full.anno, "ref/full_anno_hg20.csv", row.names=FALSE)
+cg <- e$cyclegenes; print(str(cg)); writeLines(as.character(unlist(cg[[1]])), "ref/cyclegenes.txt")
+s <- readRDS(".../komen/TNBC_nic_navin/tnbc-chemo/other/hbca_ref.sr3.rds")
+print(s); m <- s@meta.data; print(head(m)); print(colnames(m))
+cnt <- tryCatch(LayerData(s, assay="RNA", layer="counts"), error=function(err) GetAssayData(s, slot="counts", assay="RNA"))
+cnt <- as(cnt, "CsparseMatrix"); cat(dim(cnt), sum(cnt), "\n")
+writeMM(cnt, "ref/hbca_counts.mtx"); writeLines(rownames(cnt), "ref/hbca_genes.txt")
+m$cellname <- colnames(cnt); write.csv(m, "ref/hbca_meta.csv", row.names=FALSE)

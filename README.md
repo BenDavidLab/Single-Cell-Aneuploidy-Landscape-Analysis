@@ -10,7 +10,7 @@ This repository contains the R code supporting the analyses in:
 
 This study characterizes the transcriptional consequences of aneuploidy across hundreds of single-cell tumor samples, using a cohort of publicly available scRNA-seq datasets integrated with chromosome-arm-level copy number profiles inferred by the ASCETS algorithm.
 
-The analyses are organized into three scripts:
+The analyses are organized as follows:
 
 | File | Contents |
 |------|----------|
@@ -18,8 +18,9 @@ The analyses are organized into three scripts:
 | `01_main_analysis.R` | Core analysis pipeline, including AS calculation, cell-state grouping, differential gene expression, pathway enrichment, ssGSEA meta-analysis, karyotypic heterogeneity analysis, CN subclone identification, cell cycle scoring, QC aggregation, cell-phase analysis |
 | `02_recurrent_aneuploidies.R` | Analysis of the transcriptional consequences associated with recurrent chromosome-arm gains and losses: ssGSEA, meta-analysis, IPTW-controlled DGE, SC vs TCGA correlation |
 | `03_figures.R` | Code to reproduce figures from the main analysis and recurrent aneuploidy analyses |
-| `04_immune_analysis.R` | Analysis of the relationship between aneuploidy and tumor cell composition, with code to reproduce the corresponding figures|
-| `05_TAM_analysis.R` | Analysis of tumor-associated macrophages, with code to reproduce the corresponding figures |
+| `04_immune_main.R` | Aneuploidy and the tumour microenvironment in the main cohort: cell-type composition, macrophage states (M1-like / M2-like-TAM, CXCL9+ / SPP1+), T-cell states, and Figure 5 with its supplementary figures |
+| `05_immune_validation.R` | The same analyses in an independent validation cohort (3CA v2) |
+| `06_xenium_spatial/` | Spatial analysis of TNBC Xenium data (Yan et al. 2026), by Eldad Shulman: aneuploidy calling in Xenium, and macrophages and their states near more aneuploid cancer cells (code only) |
 ---
 
 ## Data Availability
