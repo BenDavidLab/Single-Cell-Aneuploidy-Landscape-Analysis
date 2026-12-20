@@ -9,13 +9,17 @@
 #   - metadata      : sample-level metadata with Malignant_Mean_AS, Cancer_type,
 #                     high_vs_low_comp, num_cells_total, etc.
 #   - malig_data    : per-sample malignant-cell AS summary
-#   - cells_AS_df   : gene-level AS per malignant cell (genes × samples)
+#   - cells_AS_df   : per-cell aneuploidy score (cells × samples)
 #   - samples_as_descriptive_summary : per-sample AS group cell counts
 #   - samples_CNheterogeneity_pairwaiseCor_df : AHS per sample
 #   - ssgsea meta-analysis CSVs
 #   - pseudo-bulk lmFit enrichment CSVs
 #   - TCGA GSEA/enrichment result CSVs
 #   - Louvain subclone summary CSV
+#   - sc_freq / tcga_freq : arm-alteration frequency tables from
+#     calcTumorArmAltStatus() and loadTaylorFreqPerCancerType()
+#   - pb_cont : pseudo-bulk vs matched bulk WGS/WES values, from
+#     pairPseudoBulkWithBulk()
 #
 # Paths for these files should be updated to your local copies.
 ################################################################################
@@ -49,6 +53,14 @@ highASColor <- "#004D40"
 midASColor  <- "#26A69A"
 lowASColor  <- "#B2DFDB"
 
+cancer_pal <- setNames(
+  c("dodgerblue4", "deeppink3", "forestgreen", "orange", "red3",
+    "yellow", "bisque3", "purple", "lightblue", "lightpink",
+    "lightgreen", "darkcyan", "darkred", "darkorange", "chocolate4"),
+  c("Brain", "Breast", "Colorectal", "HN", "Hematologic", "Kidney",
+    "Liver", "Lung", "Neuroendocrine", "Ovarian", "Pancreas",
+    "Pituitary", "Prostate", "Sarcoma", "Skin")
+)
 
 # ==============================================================================
 # Dataset Overview (Donut / Pie Chart)
@@ -137,7 +149,7 @@ plot_AS_distribution <- function(cells_AS_df, metadata_ordered) {
       color   = "#333333", linewidth = 1
     ) +
     scale_x_discrete(expand = expansion(mult = c(0.02, 0.02))) +
-    labs(x = "Sample (sorted by increasing mean AS)",
+    labs(x = "Sample",
          y = "Aneuploidy Score") +
     graph_theme +
     theme(axis.text.x = element_blank()) +
@@ -172,26 +184,40 @@ plot_cell_AS_histogram <- function(cells_long) {
 # AS Group Proportions per Sample
 # ==============================================================================
 # Stacked bar chart showing the fraction of High / Mid / Low AS cells per
-# sample, sorted by increasing sample-level mean AS.
+# sample, sorted by increasing sample-level mean AS, with a cancer-type colour
+# strip underneath. The strip and the bars share one sample order, so the
+# columns line up exactly.
 #
-# Input: samples_as_descriptive_summary — data.frame with columns
-#   highAS_cells, midAS_cells, lowAS_cells, Malignant_Mean_AS, Sample
+# Inputs:
+#   d          — data.frame with columns highAS_cells, midAS_cells, lowAS_cells,
+#                Malignant_Mean_AS, and (for the strip) a cancer-type column.
+#                Row names must be the sample identifiers.
+#   cancer_pal — named colour vector, cancer type -> colour. Pass NULL to draw
+#                the bar chart alone, without the strip.
+#   cancer_col — name of the cancer-type column in d
 
-plot_AS_groups_stacked <- function(d) {
-  d$Sample <- reorder(d$Sample, d$Malignant_Mean_AS)
-
+plot_AS_groups_stacked <- function(d, cancer_pal = NULL,
+                                   cancer_col = "Cancer_type") {
+  d$Sample <- rownames(d)
+  d <- d[order(d$Malignant_Mean_AS), ]
+  
   df_long <- d %>%
     pivot_longer(cols = c(highAS_cells, lowAS_cells, midAS_cells),
                  names_to = "Cell_Type", values_to = "Count") %>%
     mutate(Cell_Type = factor(Cell_Type,
                               levels = c("highAS_cells", "midAS_cells", "lowAS_cells")))
-
-  ggplot(df_long, aes(x = Sample, y = Count, fill = Cell_Type)) +
+  df_long$Sample <- reorder(df_long$Sample, df_long$Malignant_Mean_AS)
+  
+  # one sample order, shared by the bars and the strip
+  sample_levels <- levels(df_long$Sample)
+  
+  # ---- stacked bars; the x title moves to the strip when there is one ----
+  as_plot <- ggplot(df_long, aes(x = Sample, y = Count, fill = Cell_Type)) +
     geom_bar(position = "fill", stat = "identity", width = 1) +
+    scale_x_discrete(expand = c(0, 0)) +
     scale_y_continuous(labels = scales::percent_format(), expand = c(0, 0)) +
-    labs(x = "Samples (sorted by increasing AS)",
-         y = "% of Cells",
-         fill = "Cell Groups") +
+    labs(x = if (is.null(cancer_pal)) "Samples\nSorted by Increased AS" else NULL,
+         y = "% of Cells", fill = "Cell Groups") +
     scale_fill_manual(
       values = c(lowAS_cells  = lowASColor,
                  midAS_cells  = midASColor,
@@ -201,9 +227,43 @@ plot_AS_groups_stacked <- function(d) {
     ) +
     graph_theme +
     theme(axis.text.x        = element_blank(),
+          axis.ticks.x       = element_blank(),
           panel.grid.major.x = element_blank())
+  
+  if (is.null(cancer_pal)) return(as_plot)
+  
+  # ---- cancer-type strip ----
+  missing_types <- setdiff(unique(d[[cancer_col]]), names(cancer_pal))
+  if (length(missing_types) > 0)
+    stop("Cancer types not in cancer_pal: ", paste(missing_types, collapse = ", "))
+  
+  strip_df <- d %>%
+    dplyr::select(Sample, cancer_type = all_of(cancer_col)) %>%
+    mutate(Sample      = factor(Sample, levels = sample_levels),
+           cancer_type = factor(cancer_type,
+                                levels = intersect(names(cancer_pal), cancer_type)))
+  
+  cancer_strip <- ggplot(strip_df, aes(x = Sample, y = 1, fill = cancer_type)) +
+    geom_tile() +
+    scale_x_discrete(expand = c(0, 0)) +
+    scale_y_continuous(expand = c(0, 0)) +
+    scale_fill_manual(values = cancer_pal, name = "Cancer Type") +
+    labs(x = "Samples\nSorted by Increased AS", y = NULL) +
+    guides(fill = guide_legend(nrow = 2, title.position = "left")) +
+    graph_theme +
+    theme(axis.text.x      = element_blank(), axis.text.y  = element_blank(),
+          axis.ticks.x     = element_blank(), axis.ticks.y = element_blank(),
+          axis.line.x      = element_blank(), axis.line.y  = element_blank(),
+          axis.title.y     = element_blank(),
+          panel.grid       = element_blank(),
+          panel.border     = element_blank(),
+          panel.background = element_blank(),
+          legend.position  = "bottom",
+          legend.key.size  = unit(0.5, "cm"),
+          legend.text      = element_text(size = 12))
+  
+  as_plot / cancer_strip + plot_layout(heights = c(20, 2.5))
 }
-
 
 # ==============================================================================
 # ssGSEA Meta-Analysis Dot Plot
@@ -369,7 +429,7 @@ plot_enrichment_correlation <- function(merged_df) {
 # Input: metadata_filtered — data.frame with Malignant_Mean_AS, AHS,
 #                            AS_Group_maligAS
 
-plot_AHS_vs_AS <- function(metadata_filtered) {
+plot_AHS_vs_AS <- function(metadata_filtered, title = NULL) {
   ct   <- cor.test(metadata_filtered$Malignant_Mean_AS,
                    metadata_filtered$AHS,
                    method = "spearman", exact = FALSE)
@@ -394,7 +454,8 @@ plot_AHS_vs_AS <- function(metadata_filtered) {
              hjust = 1, vjust = 1, size = 7) +
     labs(x = "Sample Aneuploidy Score",
          y = "Karyotypic Heterogeneity Score",
-         color = "Sample AS") +
+         color = "Sample AS", 
+         title = title) +
     graph_theme
 }
 
@@ -852,7 +913,8 @@ plot_correlation_heatmap <- function(df_count, db = "HALLMARK",
     scale_fill_manual(values = corr_colors) +
     labs(x = "Chromosome Arm",
          y = "Cancer Type",
-         fill = paste0(pathways_titles_list[i], " Pathway\nEnrichment")) +
+         fill = paste0(db, " Pathway\nEnrichment"), 
+         title= paste0('Chromosome-Arm ', ifelse(cnv_type=='Loss', 'Losses', 'Gains'))) +
     graph_theme +
     theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1),
           axis.line    = element_blank())
@@ -992,7 +1054,7 @@ plot_avg_gene_expression <- function(df_long, gene, cnv_type) {
 #                  (Non_Malignant_Mean_AS, Malignant_Mean_AS) and 'value' (AS)
 #        title_label — Label to differentiate parameter stringency
 
-plot_malig_vs_nonmalig_AS <- function(df_long, title_label = "Lenient Parameters") {
+plot_malig_vs_nonmalig_AS <- function(df_long, title_label = "Sensitivity-Optimized Parameter") {
   
   df_long$condition <- factor(df_long$condition, levels = c("Non_Malignant_Mean_AS", "Malignant_Mean_AS"))
   
@@ -1021,3 +1083,247 @@ plot_malig_vs_nonmalig_AS <- function(df_long, title_label = "Lenient Parameters
           axis.text.y = element_text(size = 13), 
           legend.position = "none")
 }
+
+# ==============================================================================
+# Clinical Composition of the Dataset (Pie Charts)
+# ==============================================================================
+# Two pairs of nested pie charts: treatment status (naive / treated) and
+# sample type (primary / metastatic), each split by cancer type.
+# Slices below `label_frac` of the total are left unlabelled.
+#
+# Input: summary_df — one row per sample, with columns Cancer_type,
+#        Treatment_status, Sample_type
+
+plot_clinical_composition_pies <- function(summary_df, label_frac = 0.06) {
+  make_pie <- function(data, title) {
+    counts <- data %>%
+      count(Cancer_type, name = "count") %>%
+      mutate(is_large = count / sum(count) >= label_frac,
+             label    = ifelse(is_large,
+                               paste0(Cancer_type, "(", count, ")"), ""))
+    
+    ggplot(counts, aes(x = "", y = count, fill = Cancer_type)) +
+      geom_col(width = 1, color = "white") +
+      coord_polar(theta = "y") +
+      ggrepel::geom_text_repel(aes(label = label),
+                               position = position_stack(vjust = 0.5),
+                               size = 4, segment.size = 0.3,
+                               box.padding = 0.3, show.legend = FALSE) +
+      ggtitle(paste0(title, " (n = ", nrow(data), ")")) +
+      theme_void() +
+      theme(plot.title = element_text(hjust = 0.5, size = 14),
+            legend.position = "none")
+  }
+  
+  header <- function(txt)
+    cowplot::ggdraw() + cowplot::draw_label(txt, fontface = "bold", size = 18)
+  
+  treat <- plot_grid(
+    make_pie(summary_df %>% filter(Treatment_status == "Naive"),  "Treatment-naive"),
+    make_pie(summary_df %>% filter(Treatment_status == "Treated"), "Previously treated"),
+    nrow = 1)
+  stype <- plot_grid(
+    make_pie(summary_df %>% filter(Sample_type == "Primary"),    "Primary"),
+    make_pie(summary_df %>% filter(Sample_type == "Metastatic"), "Metastatic"),
+    nrow = 1)
+  
+  plot_grid(
+    plot_grid(header("Treatment status"), treat, ncol = 1, rel_heights = c(0.12, 1)),
+    plot_grid(header("Sample type"),      stype, ncol = 1, rel_heights = c(0.12, 1)),
+    nrow = 1)
+}
+
+
+# ==============================================================================
+# Proportion of High-AS Cells per Cancer Type
+# ==============================================================================
+# Bar chart of the median per-tumor proportion of High-AS cells, one bar per
+# cancer type, with the number of tumors above each bar.
+#
+# Input: metadata — one row per sample, with columns Cancer_type and
+#        prop_highAS_cells
+
+plot_highAS_proportion_by_type <- function(metadata) {
+  d <- metadata %>%
+    group_by(Cancer_type) %>%
+    summarise(median_prop = median(prop_highAS_cells, na.rm = TRUE),
+              n_tumors    = n(), .groups = "drop") %>%
+    arrange(desc(median_prop)) %>%
+    mutate(Cancer_type = factor(Cancer_type, levels = Cancer_type))
+  
+  ggplot(d, aes(x = Cancer_type, y = median_prop)) +
+    geom_col(fill = "gray40") +
+    geom_text(aes(label = n_tumors), vjust = -0.4, size = 4) +
+    labs(x = "Cancer Type", y = "Median Proportion of\nHigh-AS Cells") +
+    graph_theme +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+}
+
+
+# ==============================================================================
+# Karyotypic Heterogeneity per Cancer Type
+# ==============================================================================
+# Boxplots of the tumor-level karyotypic heterogeneity score (AHS) for each
+# cancer type, ordered by median, with the number of tumors in parentheses.
+#
+# Input: metadata — one row per sample, with columns Cancer_type and AHS
+
+plot_AHS_by_cancer_type <- function(metadata, min_tumors = 5) {
+  d <- metadata %>%
+    group_by(Cancer_type) %>%
+    filter(n() >= min_tumors) %>%
+    mutate(n_tumors = n(),
+           label    = paste0(Cancer_type, " (", n_tumors, ")")) %>%
+    ungroup() %>%
+    mutate(label = reorder(label, AHS, FUN = median))
+  
+  ggplot(d, aes(x = label, y = AHS)) +
+    geom_boxplot(outlier.shape = NA, fill = "gray85") +
+    geom_jitter(width = 0.15, height = 0, alpha = 0.4, size = 1) +
+    labs(x = NULL, y = "Karyotypic Heterogeneity Score") +
+    graph_theme +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+}
+
+
+# ==============================================================================
+# Single-Cell vs TCGA Arm-Alteration Frequencies (Stacked Heatmap)
+# ==============================================================================
+# Paired rows per cancer type: the single-cell frequency above the TCGA (Taylor
+# et al.) frequency, both on the signed "fraction gained minus lost" scale.
+# The per-cancer-type Pearson correlation is printed to the right of each pair.
+#
+# Inputs:
+#   sc_freq, tcga_freq — outputs of calcTumorArmAltStatus() and
+#                        loadTaylorFreqPerCancerType()
+#   ct_order    — cancer types, top to bottom
+#   ct_tcga_label — named vector, cancer type -> TCGA abbreviation
+#   min_tumors  — cancer types with fewer single-cell tumors are dropped
+
+plot_sc_vs_tcga_arm_heatmap <- function(sc_freq, tcga_freq, ct_order,
+                                        ct_tcga_label, min_tumors = 5,
+                                        clr_lim = 1.0, row_gap = 3) {
+  arms <- setdiff(paste0(rep(1:22, each = 2), c("p", "q")),
+                  c("13p", "14p", "15p", "21p", "22p"))
+  SC_COLOR <- "#1B7837"; TCGA_COLOR <- "#4D4D4D"
+  
+  freq <- inner_join(sc_freq, tcga_freq, by = c("cancer_type", "chr_arm")) %>%
+    filter(n_tumors > min_tumors) %>%
+    mutate(chr_arm = factor(chr_arm, levels = arms))
+  
+  cor_df <- freq %>%
+    group_by(cancer_type) %>%
+    summarise(r = cor(sc_mean_arm, tcga_mean_arm, method = "pearson"),
+              p = cor.test(sc_mean_arm, tcga_mean_arm)$p.value, .groups = "drop") %>%
+    mutate(sig = case_when(p < 0.001 ~ "***", p < 0.01 ~ "**",
+                           p < 0.05 ~ "*", TRUE ~ "ns"),
+           r_label = sprintf("r=%.2f%s", r, sig))
+  
+  long <- bind_rows(
+    freq %>% transmute(cancer_type, chr_arm, cohort = "SC",   mean_arm = sc_mean_arm),
+    freq %>% transmute(cancer_type, chr_arm, cohort = "TCGA", mean_arm = tcga_mean_arm)) %>%
+    mutate(cancer_type = factor(cancer_type, levels = rev(ct_order)),
+           cohort      = factor(cohort, levels = c("TCGA", "SC")),
+           y_pos       = as.integer(cancer_type) * row_gap + as.integer(cohort))
+  
+  ct_ticks <- long %>%
+    group_by(cancer_type) %>%
+    summarise(y_mid = mean(y_pos), .groups = "drop") %>%
+    mutate(y_label = paste0(ct_tcga_label[as.character(cancer_type)],
+                            "\n", cancer_type))
+  
+  row_ticks <- long %>%
+    distinct(cancer_type, cohort, y_pos) %>%
+    mutate(sq_color = if_else(cohort == "SC", SC_COLOR, TCGA_COLOR))
+  
+  cor_annot <- cor_df %>%
+    left_join(ct_ticks, by = "cancer_type") %>%
+    mutate(x_pos = length(arms) + 0.8)
+  
+  ggplot(long, aes(x = chr_arm, y = y_pos, fill = mean_arm)) +
+    geom_tile(color = "white", linewidth = 0.25, height = 0.88) +
+    scale_fill_gradient2(
+      low = "#2166AC", mid = "white", high = "#B2182B", midpoint = 0,
+      limits = c(-clr_lim, clr_lim),
+      trans  = scales::pseudo_log_trans(sigma = 0.1, base = 10),
+      name   = "Fraction gained \u2212 lost",
+      breaks = c(-0.5, 0, 0.5),
+      guide  = guide_colorbar(barwidth = 8, barheight = 0.5,
+                              title.position = "top", title.hjust = 0.5,
+                              direction = "horizontal")) +
+    geom_hline(data = ct_ticks %>% mutate(y_sep = y_mid + row_gap / 2),
+               aes(yintercept = y_sep), color = "grey60",
+               linewidth = 0.5, inherit.aes = FALSE) +
+    geom_point(data = row_ticks, aes(x = -0.2, y = y_pos, color = sq_color),
+               inherit.aes = FALSE, shape = 15, size = 5) +
+    scale_color_identity(
+      guide  = guide_legend(title = NULL, override.aes = list(size = 6),
+                            direction = "horizontal", label.position = "right"),
+      labels = c("#1B7837" = "Single-cell", "#4D4D4D" = "TCGA"),
+      breaks = c("#1B7837", "#4D4D4D")) +
+    geom_text(data = cor_annot,
+              aes(x = x_pos, y = y_mid, label = r_label,
+                  color = if_else(p < 0.05, "black", "grey55")),
+              inherit.aes = FALSE, hjust = 0, size = 5) +
+    coord_cartesian(clip = "off") +
+    scale_y_continuous(breaks = ct_ticks$y_mid, labels = ct_ticks$y_label,
+                       expand = expansion(mult = c(0.02, 0.02))) +
+    scale_x_discrete(limits = arms, expand = expansion(add = c(1.5, 1.5))) +
+    labs(x = "Chromosome arm", y = NULL) +
+    graph_theme +
+    theme(axis.text.y = element_text(size = 14, lineheight = 0.85),
+          legend.position = "bottom", legend.box = "horizontal",
+          legend.spacing = unit(1, "cm"),
+          plot.margin = margin(6, 100, 6, 20))
+}
+
+
+# ==============================================================================
+# Single-Cell vs Matched Bulk CN (Scatter)
+# ==============================================================================
+# One facet per tumor: the pseudo-bulk mean log2 deviation against the matched
+# bulk WGS or WES value, with the per-tumor Pearson correlation.
+#
+# Inputs:
+#   pb_cont   — output of pairPseudoBulkWithBulk()
+#   bulk_col  — "yuan_cn" (WGS, diploid = 2) or "wes_log2" (WES, diploid = 0)
+#   facet_col — "sample" or "wes_id"
+#   layout    — "row" or "col"
+
+plot_cn_validation_scatter <- function(pb_cont, bulk_col, facet_col,
+                                       x_label, y_label, layout = c("row", "col")) {
+  layout <- match.arg(layout)
+  diploid_x <- if (grepl("cn$", bulk_col)) 2 else 0
+  
+  cor_df <- pb_cont %>%
+    group_by(across(all_of(facet_col))) %>%
+    summarise(r = cor(sc_mean_log2, .data[[bulk_col]], method = "pearson",
+                      use = "complete.obs"),
+              p = tryCatch(cor.test(sc_mean_log2, .data[[bulk_col]])$p.value,
+                           error = function(e) NA_real_),
+              .groups = "drop") %>%
+    mutate(sig   = case_when(p < 0.001 ~ "***", p < 0.01 ~ "**",
+                             p < 0.05 ~ "*", TRUE ~ "ns"),
+           label = sprintf("r = %.2f%s", r, sig))
+  
+  ggplot(pb_cont, aes(x = .data[[bulk_col]], y = sc_mean_log2)) +
+    geom_hline(yintercept = 0,         color = "grey70", linewidth = 0.4) +
+    geom_vline(xintercept = diploid_x, color = "grey70", linewidth = 0.4) +
+    geom_smooth(method = "lm", se = TRUE, color = "#B2182B",
+                fill = "#F4A582", linewidth = 1, alpha = 0.2) +
+    geom_point(size = 3.5, alpha = 0.85, color = "grey50") +
+    geom_text(data = cor_df, aes(x = Inf, y = Inf, label = label),
+              inherit.aes = FALSE, hjust = 1.1, vjust = 1.5,
+              size = 5, fontface = "bold") +
+    facet_wrap(as.formula(paste("~", facet_col)),
+               nrow = if (layout == "row") 1 else NULL,
+               ncol = if (layout == "col") 1 else NULL, scales = "fixed") +
+    scale_x_continuous(breaks = scales::breaks_pretty(n = 4)) +
+    scale_y_continuous(breaks = scales::breaks_pretty(n = 4)) +
+    labs(x = x_label, y = y_label) +
+    graph_theme +
+    theme(strip.background = element_blank(),
+          panel.spacing    = unit(1.2, "lines"),
+          legend.position  = "none")
+}
+
