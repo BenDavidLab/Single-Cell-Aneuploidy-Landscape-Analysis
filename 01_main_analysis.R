@@ -23,7 +23,9 @@
 #  17. Dosage-Neutral Pseudo-Bulk Expression (Sample-level exclusion)
 #  18. Cancer-Type Specific ssGSEA Meta-Analysis
 #  19. Malignant vs. Non-Malignant Aneuploidy Score Baseline
-#
+#  20. Single-cell vs TCGA arm-frequency tables
+#  21. Single-cell vs matched bulk WGS / WES
+#  22.  CopyKAT concordance with the primary copy-number calls
 # NOTE: This code is provided for transparency. The gene expression data are
 # publicly available; paths should be updated to your local copies.
 ################################################################################
@@ -37,13 +39,17 @@
 #   | `Sample` | Sample identifier |
 #   | `Study` | Study/paper identifier |
 #   | `Cancer_type` | Cancer type label |
+#   | `Cancer_specific_type` | Finer subtype label, used by calcTumorArmAltStatus() |
 #   | `Expression_file_type` | 0 = UMI (10X), 1 = TPM (Smart-seq2), 2 = excluded |
-#     | `Cells_path` | Path to cells CSV (columns: `cell_name`, `sample`, `cell_type`) |
-#     | `Cna_mat` | Path to chromosome-arm CNA matrix (TSV; rows = cells, columns = chr arms) |
-#     | `Norm_Expression_path` | Path to normalized (centered) expression matrix |
-#     | `Norm_Without_Center_Expression_path` | Path to normalized (non-centered) expression matrix |
-#     | `Gene_cna_mat` | Path to gene-level CNA matrix (space-separated) |
-    
+#   | `Cells_path` | Path to cells CSV (columns: `cell_name`, `sample`, `cell_type`) |
+#   | `Genes_path` | Path to the gene list for the raw expression matrix |
+#   | `Expression_path` | Path to the raw (Matrix Market) expression matrix |
+#   | `Cna_mat` | Path to chromosome-arm CNA calls (TSV; rows = cells, columns = chr arms) |
+#   | `Cna_weigthed_mat` | Path to the ASCETS weighted-average arm values (TSV, same layout) |
+#   | `Norm_Expression_path` | Path to normalized (centered) expression matrix |
+#   | `Norm_Without_Center_Expression_path` | Path to normalized (non-centered) expression matrix |
+#   | `Gene_cna_mat` | Path to gene-level CNA matrix (space-separated) |
+
 
 # ==============================================================================
 # 0.  Libraries & shared aesthetics
@@ -109,7 +115,10 @@ calculate_AS <- function(cna_df, sample_cells) {
 # Input:  sample_info — data.frame with an 'AS' column; rows = cells
 # Output: same data.frame with an added 'pred' column
 #
-# For more stringent classification, apply alternative AS cutoffs.
+# Sensitivity-optimized calls (high = 7, low = 3) are used throughout the paper.
+# The specificity-optimized analysis was produced by re-running the whole
+# pipeline with high_value = 4 and low_value = 1 set in this function; no
+# other code was changed.
 
 divide_cells_by_AS <- function(sample_info) {
   sorted_df   <- sample_info[order(sample_info$AS), ]
@@ -1028,11 +1037,8 @@ pseudoBulk_lmFit <- function(metadata, gene_expression, output_file) {
   j <- 4   # first gene column
 
   for (i in j:ncol(final_data)) {
-    form   <- as.formula(paste0("`",
-      colnames(final_data)[i], , "` ~ ",
-      paste(score_option, "Cancer_type", sep = "+"),
-      sep = "~"
-    ))
+    form <- as.formula(paste0("`", colnames(final_data)[i], "` ~ ",
+                              score_option, " + Cancer_type"))
     lm_fit <- lm(form, data = final_data)
     res    <- rbind(res, c(
       colnames(final_data)[i],
@@ -1441,7 +1447,7 @@ collect_qc_and_AS <- function(sampleFilesMap) {
 # based on karyotypic heterogeneity.
 #
 # Input:
-#   ssgsea_ttest_path  — directory containing per-sample ssgsea_tTestRes_<DB>.csv
+#   ssgsea_ttest_path  — directory containing per-sample ssgsea_<DB>_tTestRes.csv
 #   ahs_df             — data.frame with columns: name (sample ID), AHS
 #   result_file_homo   — output CSV for homogeneous samples
 #   result_file_hetro  — output CSV for heterogeneous samples
@@ -1458,8 +1464,9 @@ ssgsea_metaAnalysis_AHS_stratified <- function(ssgsea_ttest_path,
   
   run_meta <- function(sample_names, result_file) {
     files <- list.files(ssgsea_ttest_path,
-                        pattern = paste0("ssgsea_tTestRes_",
-                                         pathways_titles_list[pathway_index], ".csv"),
+                        pattern = paste0("ssgsea_",
+                                         pathways_titles_list[pathway_index],
+                                         "_tTestRes.csv"),
                         full.names = TRUE, recursive = TRUE)
     combined <- bind_rows(lapply(files, read.csv), .id = "id") %>%
       mutate(sampleID = gsub("[. -]", "_", sampleID)) %>%
@@ -2073,3 +2080,462 @@ calculate_malig_vs_nonmalig_AS <- function(sampleFilesMap, outputPrefix, filenam
   write.csv(df, file.path(outputPrefix, paste0("malignant_nonMalig_meanAS_metadata", filename_suffix, ".csv")), row.names = FALSE)
   invisible(df)
 }
+
+# ==============================================================================
+# 20.  Single-Cell vs TCGA Arm-Alteration Frequencies
+# ==============================================================================
+# A tumor is called altered on an arm when >= ALT_THRESHOLD of its malignant
+# cells carry that alteration. Per-cancer-type frequencies are then compared
+# with the Taylor et al. TCGA frequencies.   
+#
+# Inputs:
+#   sampleFilesMap — data.frame, see README.md
+#   outputPrefix   — base output path
+#   alt_threshold  — fraction of cells required to call a tumor altered (0.7)
+#   min_cells      — minimum malignant cells per tumor (20)
+# Outputs (written to outputPrefix):
+#   tumor_arm_alteration_status_perSample.csv
+#   tumor_arm_alteration_freq_perCancerType.csv
+
+calcTumorArmAltStatus <- function(sampleFilesMap, outputPrefix,
+                                  alt_threshold = 0.7, min_cells = 20,
+                                  cell_type_keep = "malignant",
+                                  subtype_filter = NULL) {
+  arms <- setdiff(paste0(rep(1:22, each = 2), c("p", "q")),
+                  c("13p", "14p", "15p", "21p", "22p"))   # acrocentric
+  cells_cache <- list()
+  
+  classify_one <- function(i, sample, cancer_type, specific_type) {
+    allowed <- subtype_filter[[cancer_type]]
+    if (!is.null(allowed) && !specific_type %in% allowed) return(NULL)
+    
+    cp <- sampleFilesMap[i, "Cells_path"]
+    if (is.null(cells_cache[[cp]]))
+      cells_cache[[cp]] <<- tryCatch(read.csv(cp, stringsAsFactors = FALSE),
+                                     error = function(e) NULL)
+    cells_df <- cells_cache[[cp]]
+    if (is.null(cells_df)) return(NULL)
+    
+    sample_cells <- as.character(cells_df[
+      cells_df$sample == sample &
+        tolower(cells_df$cell_type) == tolower(cell_type_keep), "cell_name"])
+    if (length(sample_cells) == 0) return(NULL)
+    
+    cna_df <- tryCatch(
+      read.csv(sampleFilesMap[i, "Cna_mat"], sep = "\t", stringsAsFactors = FALSE) %>%
+        remove_rownames() %>% column_to_rownames("sample"),
+      error = function(e) NULL)
+    if (is.null(cna_df)) return(NULL)
+    colnames(cna_df) <- gsub("^X([0-9])", "\\1", colnames(cna_df))
+    
+    common_cells <- intersect(sample_cells, rownames(cna_df))
+    if (length(common_cells) < min_cells) return(NULL)
+    
+    common_arms <- intersect(arms, colnames(cna_df))
+    cna_sub     <- cna_df[common_cells, common_arms, drop = FALSE]
+    
+    arm_stats <- as.data.frame(t(apply(cna_sub, 2, function(x)
+      c(frac_gain = mean(x == "AMP", na.rm = TRUE),
+        frac_loss = mean(x == "DEL", na.rm = TRUE)))))
+    arm_stats$chr_arm <- rownames(arm_stats); rownames(arm_stats) <- NULL
+    
+    arm_stats %>%
+      mutate(status = case_when(frac_gain >= alt_threshold ~ "GAIN",
+                                frac_loss >= alt_threshold ~ "LOSS",
+                                TRUE                       ~ "NEUTRAL"),
+             n_cells = nrow(cna_sub), sample = sample, cancer_type = cancer_type) %>%
+      dplyr::select(sample, cancer_type, chr_arm, frac_gain, frac_loss,
+                    n_cells, status)
+  }
+  
+  all_results <- lapply(seq_len(nrow(sampleFilesMap)), function(i) {
+    tryCatch(classify_one(i,
+                          sampleFilesMap[i, "Sample"],
+                          sampleFilesMap[i, "Cancer_type"],
+                          sampleFilesMap[i, "Cancer_specific_type"]),
+             error = function(e) NULL)
+  })
+  
+  tumor_arm_status <- bind_rows(Filter(Negate(is.null), all_results))
+  write.csv(tumor_arm_status,
+            file.path(outputPrefix, "tumor_arm_alteration_status_perSample.csv"),
+            row.names = FALSE)
+  
+  ct_arm_freq <- tumor_arm_status %>%
+    group_by(cancer_type, chr_arm) %>%
+    summarise(n_tumors        = n_distinct(sample),
+              sc_freq_gain    = mean(status == "GAIN"),
+              sc_freq_loss    = mean(status == "LOSS"),
+              sc_freq_altered = mean(status %in% c("GAIN", "LOSS")),
+              sc_mean_arm     = mean(case_when(status == "GAIN" ~  1,
+                                               status == "LOSS" ~ -1,
+                                               TRUE             ~  0)),
+              .groups = "drop")
+  write.csv(ct_arm_freq,
+            file.path(outputPrefix, "tumor_arm_alteration_freq_perCancerType.csv"),
+            row.names = FALSE)
+  
+  invisible(list(per_sample = tumor_arm_status, per_cancer_type = ct_arm_freq))
+}
+
+
+# Taylor et al. TCGA arm-level frequencies, on the same scale.
+#     tcga_types — named list: single-cell cancer type -> TCGA abbreviation(s)
+loadTaylorFreqPerCancerType <- function(taylorPath, tcga_types, arms,
+                                        outputPrefix) {
+  taylor <- read.csv(taylorPath, stringsAsFactors = FALSE,
+                     fileEncoding = "UTF-8-BOM", check.names = TRUE)
+  arm_cols <- paste0("X", arms)
+  
+  tcga_freq <- bind_rows(lapply(names(tcga_types), function(ct) {
+    ct_rows <- taylor[taylor$Type %in% tcga_types[[ct]], arm_cols, drop = FALSE]
+    if (nrow(ct_rows) == 0) return(NULL)
+    bind_rows(lapply(arm_cols, function(arm_col) {
+      x <- ct_rows[[arm_col]]
+      data.frame(cancer_type       = ct,
+                 chr_arm           = sub("^X", "", arm_col),
+                 n_tcga            = sum(!is.na(x)),
+                 tcga_freq_gain    = mean(x ==  1, na.rm = TRUE),
+                 tcga_freq_loss    = mean(x == -1, na.rm = TRUE),
+                 tcga_freq_altered = mean(x !=  0, na.rm = TRUE),
+                 tcga_mean_arm     = mean(x, na.rm = TRUE),
+                 stringsAsFactors  = FALSE)
+    }))
+  }))
+  
+  write.csv(tcga_freq,
+            file.path(outputPrefix, "tcga_arm_alteration_freq_perCancerType.csv"),
+            row.names = FALSE)
+  invisible(tcga_freq)
+}
+
+
+
+# ==============================================================================
+# 21.  Single-Cell vs Matched Bulk WGS / WES
+# ==============================================================================
+# Loads the weighted arm-level CNA matrix for the tumors that have matched bulk
+# genomic data, and pairs the pseudo-bulk mean with the bulk value per
+# chromosome or arm.   
+#
+# Inputs:
+#   sampleFilesMap — data.frame, see README.md
+#   samples        — character vector of sample identifiers
+#   wesIdMap       — optional named vector mapping sample -> bulk sample id
+# Output: named list of long data.frames (cell, sample, arm, chr, log2_cn)
+
+loadSCweightedArmData <- function(sampleFilesMap, samples, wesIdMap = NULL,
+                                  cellTypeKeep = "malignant", min_cells = 20) {
+  arms <- setdiff(paste0(rep(1:22, each = 2), c("p", "q")),
+                  c("13p", "14p", "15p", "21p", "22p"))
+  arm_to_chr <- setNames(paste0("chr", sub("[pq]$", "", arms)), arms)
+  
+  out <- lapply(samples, function(s) {
+    idx <- which(as.character(sampleFilesMap$Sample) == as.character(s))
+    if (length(idx) == 0) return(NULL)
+    idx <- idx[1]
+    
+    cells_df <- tryCatch(read.csv(sampleFilesMap[idx, "Cells_path"],
+                                  stringsAsFactors = FALSE),
+                         error = function(e) NULL)
+    if (is.null(cells_df)) return(NULL)
+    
+    mal_cells <- as.character(cells_df[
+      as.character(cells_df$sample) == as.character(s) &
+        tolower(cells_df$cell_type) == tolower(cellTypeKeep), "cell_name"])
+    
+    cna_df <- tryCatch(
+      read.csv(sampleFilesMap[idx, "Cna_weigthed_mat"], sep = "\t",
+               stringsAsFactors = FALSE) %>%
+        remove_rownames() %>% column_to_rownames(var = colnames(.)[1]),
+      error = function(e) NULL)
+    if (is.null(cna_df)) return(NULL)
+    colnames(cna_df) <- gsub("^X([0-9])", "\\1", colnames(cna_df))
+    
+    common_cells <- intersect(mal_cells, rownames(cna_df))
+    if (length(common_cells) < min_cells) return(NULL)
+    
+    res <- cna_df[common_cells, intersect(arms, colnames(cna_df)), drop = FALSE] %>%
+      rownames_to_column("cell") %>%
+      pivot_longer(-cell, names_to = "arm", values_to = "log2_cn") %>%
+      mutate(sample = s,
+             chr    = factor(arm_to_chr[arm],
+                             levels = paste0("chr", 1:22)),
+             arm    = factor(arm, levels = arms))
+    if (!is.null(wesIdMap)) res$wes_id <- wesIdMap[s]
+    res
+  })
+  setNames(Filter(Negate(is.null), out), samples[!sapply(out, is.null)])
+}
+
+
+# Pseudo-bulk vs bulk pairing, at chromosome or arm resolution.
+#     resolution — "chr" for WGS (Yuan), "arm" for WES (Puram, Jerby-Arnon)
+pairPseudoBulkWithBulk <- function(sc_list, bulk_long, resolution = c("chr", "arm"),
+                                   bulk_col, join_by, sample_id_col = "sample") {
+  resolution <- match.arg(resolution)
+  
+  bind_rows(lapply(names(sc_list), function(s) {
+    d <- sc_list[[s]]
+    if (resolution == "chr")
+      d <- d %>% group_by(cell, sample, chr) %>%
+        summarise(log2_cn = mean(log2_cn, na.rm = TRUE), .groups = "drop")
+    
+    grp <- c(sample_id_col,
+             if ("wes_id" %in% names(d)) "wes_id",
+             if (resolution == "chr") "chr" else "arm")
+    d %>% group_by(across(all_of(grp))) %>%
+      summarise(sc_mean_log2 = mean(log2_cn, na.rm = TRUE), .groups = "drop")
+  })) %>%
+    left_join(bulk_long, by = join_by) %>%
+    filter(!is.na(.data[[bulk_col]]))
+}
+
+# ==============================================================================
+# 22.  CopyKAT Concordance with the Primary Copy-Number Calls
+# ==============================================================================
+# Independent validation of the arm-level copy-number calls. CopyKAT is run on
+# a random subset of tumors, its per-bin output is converted to .seg files and
+# passed through the same ASCETS pipeline as the primary calls (see
+# 00_CNA_calling_and_visualization.py, sections 1b and 2), and the two methods
+# are then compared here.
+#
+# For each tumor:
+#   1. take the malignant cells (cell_type == "malignant", as everywhere else)
+#   2. pseudo-bulk = mean over those cells of each arm's weighted-average value,
+#      separately for the two methods
+#   3. correlate the two pseudo-bulk profiles across chromosome arms
+# The correlations do not depend on the CopyKAT value scale: rescaling leaves
+# both Pearson r and Spearman rho unchanged.
+#
+# Control: the primary profile of each tumor is also correlated with the
+# CopyKAT profile of every OTHER tumor. Both methods read the same expression
+# matrix, so arm profiles can resemble each other for generic reasons
+# (recurrent arm changes, chromosome-level expression biases); if the agreement
+# is specific to the tumor, the same-tumor value is clearly higher.
+#
+# Inputs:
+#   sampleFilesMap — data.frame, see the column table at the top of this file
+#   subset_df      — the tumors CopyKAT was run on; columns Study, Sample, A_id
+#                    (A_id = the .seg stem, i.e. the ASCETS output folder name)
+#   ckBase         — root of the CopyKAT ASCETS tree,
+#                    <ckBase>/<Study>/<Study>_CNA/<A_id>/
+#   outputPrefix   — where the result CSVs are written
+#   dataRoot       — folder that relative "./Studies/..." paths in the map are
+#                    relative to
+# Outputs (written to outputPrefix):
+#   copykat_concordance_perSample.csv   one row per tumor, with both
+#                                       correlations and the control columns
+#   copykat_concordance_summary.csv     median / IQR / range, and a one-sample
+#                                       Wilcoxon signed-rank test against 0
+#   copykat_concordance_control.csv     same-tumor vs other-tumors summary
+#   copykat_profiles_primary.csv        the pseudo-bulk profiles, both methods
+#   copykat_profiles_copykat.csv
+
+COPYKAT_MIN_ARMS  <- 10   # fewest arms a correlation needs
+COPYKAT_MIN_CELLS <- 10   # fewest malignant cells a tumor needs
+
+# ---- internal helpers --------------------------------------------------------
+
+# The map mixes relative ("./Studies/...") and absolute paths.
+resolveMapPath <- function(path, dataRoot) {
+  if (is.na(path) || !nzchar(path)) return(NA_character_)
+  if (grepl("^(/|[A-Za-z]:[/\\\\])", path)) return(path)
+  file.path(dataRoot, sub("^\\./", "", path))
+}
+
+# ASCETS *_ordered.txt: first column = cell name, then one column per arm.
+readArmValueTable <- function(path) {
+  df <- read.delim(path, header = TRUE, sep = "\t", check.names = FALSE,
+                   quote = "", comment.char = "", stringsAsFactors = FALSE)
+  m <- as.matrix(df[, -1, drop = FALSE])
+  storage.mode(m) <- "double"
+  rownames(m) <- as.character(df[[1]])
+  m[, !(colnames(m) %in% c("Xp", "Xq", "Yp", "Yq")), drop = FALSE]
+}
+
+# The weighted-average file: the path listed in the map, else a file in the
+# same folder as the arm calls.
+findWeightedFile <- function(listedPath, folder) {
+  if (!is.na(listedPath) && file.exists(listedPath) && !dir.exists(listedPath))
+    return(listedPath)
+  if (!is.na(folder) && dir.exists(folder)) {
+    for (pat in c("weighted_average_segmeans_ordered\\.txt$",
+                  "weighted_average_segmeans\\.txt$")) {
+      f <- sort(list.files(folder, pattern = pat, full.names = TRUE))
+      if (length(f) > 0) return(f[1])
+    }
+  }
+  NA_character_
+}
+
+safeArmCor <- function(x, y, method) {
+  ok <- is.finite(x) & is.finite(y)
+  if (sum(ok) < COPYKAT_MIN_ARMS || sd(x[ok]) == 0 || sd(y[ok]) == 0)
+    return(NA_real_)
+  cor(x[ok], y[ok], method = method)
+}
+
+# Pseudo-bulk arm profile of one tumor under both methods.
+copykatSampleProfiles <- function(primPath, ckPath, cellsPath, sample) {
+  prim <- readArmValueTable(primPath)
+  ck   <- readArmValueTable(ckPath)
+  
+  cells <- read.csv(cellsPath, check.names = FALSE, stringsAsFactors = FALSE,
+                    fileEncoding = "latin1", colClasses = "character")
+  names(cells)[grepl("cell_name$", names(cells))] <- "cell_name"  # drops a BOM
+  mal0 <- cells$cell_name[as.character(cells$sample) == as.character(sample) &
+                            !is.na(cells$cell_type) &
+                            tolower(cells$cell_type) == "malignant"]
+  
+  mal  <- intersect(intersect(mal0, rownames(prim)), rownames(ck))
+  arms <- intersect(colnames(prim), colnames(ck))
+  
+  list(n_cells = length(mal), arms = arms,
+       primary = if (length(mal)) colMeans(prim[mal, arms, drop = FALSE], na.rm = TRUE) else NULL,
+       copykat = if (length(mal)) colMeans(ck[mal, arms, drop = FALSE],   na.rm = TRUE) else NULL)
+}
+
+summariseArmCor <- function(x, label) {
+  x <- x[is.finite(x)]
+  if (length(x) == 0)
+    return(data.frame(metric = label, n = 0, median = NA, q25 = NA, q75 = NA,
+                      min = NA, max = NA, n_positive = NA, p_wilcoxon_vs_0 = NA))
+  data.frame(metric = label, n = length(x), median = median(x),
+             q25 = unname(quantile(x, 0.25)), q75 = unname(quantile(x, 0.75)),
+             min = min(x), max = max(x), n_positive = sum(x > 0),
+             p_wilcoxon_vs_0 = if (length(x) >= 6)
+               suppressWarnings(wilcox.test(x, mu = 0, exact = FALSE)$p.value)
+             else NA_real_)
+}
+
+# ---- main --------------------------------------------------------------------
+
+compareCopykatToPrimary <- function(sampleFilesMap, subset_df, ckBase,
+                                    outputPrefix, dataRoot = ".") {
+  map_key    <- paste(sampleFilesMap$Study, sampleFilesMap$Sample, sep = "|")
+  subset_df$key <- paste(subset_df$Study, subset_df$Sample, sep = "|")
+  
+  # every column is created up front, so the control block below can always
+  # write into it, whichever tumors passed
+  res <- subset_df
+  res$n_cells   <- NA_integer_;  res$n_arms    <- NA_integer_
+  res$pearson   <- NA_real_;     res$spearman  <- NA_real_
+  res$status    <- NA_character_
+  res$pearson_other_tumours_median  <- NA_real_
+  res$spearman_other_tumours_median <- NA_real_
+  res$pearson_rank_of_same_tumour   <- NA_integer_
+  res$spearman_rank_of_same_tumour  <- NA_integer_
+  
+  prof_primary <- list(); prof_copykat <- list()
+  
+  for (i in seq_len(nrow(subset_df))) {
+    key <- subset_df$key[i]
+    m   <- match(key, map_key)
+    if (is.na(m)) { res$status[i] <- "key_not_in_map"; next }
+    
+    calls_p   <- resolveMapPath(sampleFilesMap[m, "Cna_mat"], dataRoot)
+    primPath  <- findWeightedFile(
+      resolveMapPath(sampleFilesMap[m, "Cna_weigthed_mat"], dataRoot),
+      if (is.na(calls_p)) NA_character_ else dirname(calls_p))
+    ckDir     <- file.path(ckBase, subset_df$Study[i],
+                           paste0(subset_df$Study[i], "_CNA"), subset_df$A_id[i])
+    ckPath    <- findWeightedFile(
+      file.path(ckDir, paste0(subset_df$A_id[i],
+                              "_arm_weighted_average_segmeans_ordered.txt")), ckDir)
+    cellsPath <- resolveMapPath(sampleFilesMap[m, "Cells_path"], dataRoot)
+    
+    if (is.na(primPath)) { res$status[i] <- "no_primary_weighted_file"; next }
+    if (is.na(ckPath))   { res$status[i] <- "no_copykat_weighted_file"; next }
+    
+    pr <- tryCatch(copykatSampleProfiles(primPath, ckPath, cellsPath,
+                                         subset_df$Sample[i]),
+                   error = function(e) NULL)
+    if (is.null(pr)) { res$status[i] <- "read_error"; next }
+    
+    res$n_cells[i] <- pr$n_cells; res$n_arms[i] <- length(pr$arms)
+    if (pr$n_cells < COPYKAT_MIN_CELLS || length(pr$arms) < COPYKAT_MIN_ARMS) {
+      res$status[i] <- "too_few_cells_or_arms"; next
+    }
+    res$pearson[i]  <- safeArmCor(pr$primary, pr$copykat, "pearson")
+    res$spearman[i] <- safeArmCor(pr$primary, pr$copykat, "spearman")
+    res$status[i]   <- if (is.finite(res$pearson[i]) && is.finite(res$spearman[i]))
+      "ok" else "no_finite_correlation"
+    
+    if (res$status[i] == "ok") {
+      prof_primary[[key]] <- pr$primary; prof_copykat[[key]] <- pr$copykat
+    }
+  }
+  
+  ok <- res[res$status %in% "ok", ]
+  message(nrow(ok), " of ", nrow(res), " tumors compared")
+  summ <- rbind(summariseArmCor(ok$pearson,  "Pearson r"),
+                summariseArmCor(ok$spearman, "Spearman rho"))
+  
+  # ---- control: same tumor vs the other tumors ----
+  summ_ctl <- NULL
+  if (length(prof_primary) >= 3) {
+    all_arms <- Reduce(intersect, lapply(prof_primary, names))
+    as_mat <- function(lst) t(sapply(lst, function(v) v[all_arms]))
+    P <- as_mat(prof_primary); C <- as_mat(prof_copykat)
+    
+    crossCor <- function(method) {   # rows: primary of i; columns: CopyKAT of j
+      M <- matrix(NA_real_, nrow(P), nrow(C), dimnames = list(rownames(P), rownames(C)))
+      for (a in seq_len(nrow(P))) for (b in seq_len(nrow(C)))
+        M[a, b] <- safeArmCor(P[a, ], C[b, ], method)
+      M
+    }
+    controlTable <- function(M) {
+      n <- nrow(M)
+      data.frame(key = rownames(M), matched = diag(M),
+                 other_median = sapply(seq_len(n), \(a) median(M[a, -a], na.rm = TRUE)),
+                 matched_rank = sapply(seq_len(n), \(a) 1 + sum(M[a, -a] > M[a, a], na.rm = TRUE)),
+                 stringsAsFactors = FALSE, row.names = NULL)
+    }
+    summariseControl <- function(ct, label) {
+      d <- ct$matched - ct$other_median; k <- is.finite(d)
+      data.frame(metric = label, n_tumours = sum(k),
+                 median_same_tumour   = median(ct$matched[k]),
+                 median_other_tumours = median(ct$other_median[k]),
+                 median_difference    = median(d[k]),
+                 n_same_higher        = sum(d[k] > 0),
+                 n_same_is_best_match = sum(ct$matched_rank[k] == 1),
+                 p_wilcoxon_vs_0 = if (sum(k) >= 6)
+                   suppressWarnings(wilcox.test(d[k], mu = 0, exact = FALSE)$p.value)
+                 else NA_real_)
+    }
+    
+    ctl_p <- controlTable(crossCor("pearson"))
+    ctl_s <- controlTable(crossCor("spearman"))
+    idx   <- match(ctl_p$key, res$key)
+    res$pearson_other_tumours_median[idx]  <- ctl_p$other_median
+    res$pearson_rank_of_same_tumour[idx]   <- ctl_p$matched_rank
+    res$spearman_other_tumours_median[idx] <- ctl_s$other_median
+    res$spearman_rank_of_same_tumour[idx]  <- ctl_s$matched_rank
+    
+    summ_ctl <- rbind(summariseControl(ctl_p, "Pearson r"),
+                      summariseControl(ctl_s, "Spearman rho"))
+    write.csv(summ_ctl, file.path(outputPrefix, "copykat_concordance_control.csv"),
+              row.names = FALSE)
+  }
+  
+  profileTable <- function(lst) {
+    all_arms <- Reduce(union, lapply(lst, names))
+    tab <- t(sapply(lst, function(v) v[all_arms]))
+    colnames(tab) <- all_arms
+    data.frame(key = names(lst), tab, check.names = FALSE)
+  }
+  write.csv(res,  file.path(outputPrefix, "copykat_concordance_perSample.csv"),
+            row.names = FALSE)
+  write.csv(summ, file.path(outputPrefix, "copykat_concordance_summary.csv"),
+            row.names = FALSE)
+  if (length(prof_primary)) {
+    write.csv(profileTable(prof_primary),
+              file.path(outputPrefix, "copykat_profiles_primary.csv"), row.names = FALSE)
+    write.csv(profileTable(prof_copykat),
+              file.path(outputPrefix, "copykat_profiles_copykat.csv"), row.names = FALSE)
+  }
+  
+  invisible(list(per_sample = res, summary = summ, control = summ_ctl))
+}
+
