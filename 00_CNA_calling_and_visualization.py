@@ -4,12 +4,14 @@
 # Python analysis pipeline supporting the single-cell aneuploidy study.
 #
 # This script covers:
-#   1.  Chromosome-arm CNA calling via ASCETS
+#   1.  Chromosome-arm CNA calling via ASCETS, from the primary .seg files and
+#       from CopyKAT output
 #   2.  Reordering ASCETS output files into canonical arm order
 #   3.  Building per-sample enrichment q-value matrices from DGE results
 #   4.  Visualizing enrichment matrices as clustered heatmaps
 #   5.  Visualizing copy number profiles as cell × arm / cell × gene heatmaps,
-#       with cells grouped by cell type, AS group, or CN subclone
+#       with cells grouped by cell type, AS group or CN subclone, and primary
+#       vs CopyKAT side by side
 #
 # NOTE: Input data (CNA matrices, cell metadata, enrichment CSVs) are produced
 # by the R scripts (01_main_analysis.R, 02_recurrent_aneuploidies.R).
@@ -50,6 +52,15 @@ ARM_ORDER = [
 # CNA value → integer mapping used in arm-level heatmaps
 CNA_VALUE_MAP = {"AMP": 1, "DEL": -1, "NEUTRAL": 0, "NC": 0, "LOWCOV": 0}
 
+
+# CopyKAT values are relative expression on its own scale, not log2 ratios.
+# Multiply them by this factor before ASCETS, whose thresholds are set for the
+# primary scale. Left at 1.0 for the published comparison: the reported metrics
+# are correlations of the continuous weighted arm values, which a rescaling
+# leaves unchanged. Choose any other value from CopyKAT's own value
+# distribution (e.g. the spread of the reference cells), never from the
+# concordance result.
+COPYKAT_TO_LOG2 = 1.0
 
 # ==============================================================================
 # 1.  Chromosome-Arm CNA Calling via ASCETS
@@ -106,6 +117,135 @@ def _run_ascets_one_file(filename, ascets_script, arm_coords):
     os.system(cmd)
     print(f'{sample_id} completed!')
 
+# ==============================================================================
+# 1b.  CopyKAT Output -> .seg -> ASCETS
+# ==============================================================================
+# CopyKAT writes a matrix of ~220 kb genomic bins, not arm calls. To get
+# arm-level values that are directly comparable with the primary ones, the
+# matrix is written as a .seg file in the same tree layout as the primary one:
+#
+#     <ck_base>/<Study>/<Study>_CNA/<A_id>.seg
+#
+# so run_ascets(ck_base, ...) and reorder_ascets_outputs(ck_base) above work
+# unchanged and produce <A_id>/<A_id>_arm_level_calls_ordered.txt and
+# <A_id>/<A_id>_arm_weighted_average_segmeans_ordered.txt.
+#
+# The concordance itself is computed in 01_main_analysis.R, section 22.
+
+def _r_make_names(name):
+    """Approximate R's make.names(): CopyKAT column names may be sanitised."""
+    import re
+    n = re.sub(r'[^A-Za-z0-9._]', '.', name)
+    if not re.match(r'^([A-Za-z]|\.(?![0-9]))', n):
+        n = 'X' + n
+    return n
+
+
+def cnamat_to_seg(cnamat_path, barcodes, out_seg, scale=COPYKAT_TO_LOG2,
+                  decimals=3, num_mark=0, chunk_bins=300):
+    """
+    Write one .seg row per CopyKAT bin and cell, with no merging of equal
+    values — the same structure as the primary .seg files (one row per measured
+    feature and cell).
+
+    CopyKAT's final matrix has columns chrom, chrompos (bin start), abspos, then
+    one column per cell. It carries no gene symbols and no bin ends, so a bin
+    runs from its start to the start of the next bin - 1, and the last bin of a
+    chromosome is given the median bin width.
+
+    Input:
+        cnamat_path — copykat_CNAmat.tsv.gz
+        barcodes    — the original cell names, to undo R's name sanitising
+        out_seg     — .seg file to write
+    Output columns, the layout ASCETS reads:
+        sample, chrom, segment_start, segment_end, num_mark, log2ratio
+    num_mark is a placeholder (0 in the primary .seg files); ASCETS only needs
+    the column to be present.
+
+    Returns the number of rows written.
+    """
+    cna = pd.read_csv(cnamat_path, sep='\t')
+    for c in ['chrom', 'chrompos']:
+        assert c in cna.columns, f"{c} missing in {cnamat_path}"
+
+    skip       = {'chrom', 'chrompos', 'abspos'}
+    cell_cols  = [c for c in cna.columns if c not in skip]
+    lookup     = {**{_r_make_names(b): b for b in barcodes},
+                  **{b: b for b in barcodes}}
+    use        = [(c, lookup.get(c)) for c in cell_cols if lookup.get(c) is not None]
+    if len(use) < 0.9 * len(cell_cols):
+        raise ValueError(f"only {len(use)}/{len(cell_cols)} CNAmat columns matched barcodes")
+
+    cna = cna[cna['chrom'].astype(str).str.fullmatch(r'\d+')].copy()
+    cna['chrom'] = cna['chrom'].astype(int)
+    cna = cna[cna['chrom'].between(1, 22)]          # autosomes, as in the heatmaps
+    cna = cna.sort_values(['chrom', 'chrompos'], kind='stable').reset_index(drop=True)
+
+    cols  = [c for c, _ in use]
+    names = np.array([n for _, n in use], dtype=object)
+    pos   = cna['chrompos'].to_numpy(dtype=np.int64)
+    chrom = cna['chrom'].to_numpy()
+
+    end = np.empty_like(pos)
+    for ch in np.unique(chrom):
+        idx  = np.flatnonzero(chrom == ch)
+        p    = pos[idx]
+        last = p[-1] + (int(np.median(np.diff(p))) if len(p) > 1 else 1)
+        end[idx] = np.append(p[1:] - 1, last)
+    n_bad = int((end < pos).sum())
+    if n_bad:
+        print(f"  [{os.path.basename(out_seg)}] {n_bad} bins share a start position "
+              f"with the next bin; their end was set to their start")
+        end = np.maximum(end, pos)
+
+    vals = np.round(cna[cols].to_numpy(dtype=float) * scale, decimals)   # bins x cells
+    os.makedirs(os.path.dirname(os.path.abspath(out_seg)), exist_ok=True)
+
+    n_cells, n_rows = len(names), 0
+    with open(out_seg, 'w') as fh:
+        fh.write('sample\tchrom\tsegment_start\tsegment_end\tnum_mark\tlog2ratio\n')
+        for a in range(0, len(pos), chunk_bins):      # chunked, to keep memory low
+            b  = min(a + chunk_bins, len(pos))
+            nb = b - a
+            df = pd.DataFrame({
+                'sample':        np.tile(names, nb),
+                'chrom':         np.repeat(chrom[a:b], n_cells),
+                'segment_start': np.repeat(pos[a:b],   n_cells),
+                'segment_end':   np.repeat(end[a:b],   n_cells),
+                'num_mark':      num_mark,
+                'log2ratio':     vals[a:b, :].ravel(),
+            })
+            df = df[df['log2ratio'].notna()]
+            df.to_csv(fh, sep='\t', index=False, header=False)
+            n_rows += len(df)
+    return n_rows
+
+
+def build_copykat_seg_tree(run_status, ck_base, ref_mode='provided',
+                           scale=COPYKAT_TO_LOG2):
+    """
+    Write <ck_base>/<Study>/<Study>_CNA/<A_id>.seg for every tumor CopyKAT
+    finished.
+
+    Input:
+        run_status — data.frame with columns sample_dir, status, Study, A_id;
+                     rows with status != 'ok' are skipped
+        ck_base    — root of the CopyKAT tree to build
+    Afterwards, run the pipeline above on that tree:
+        run_ascets(ck_base, ascets_script, arm_coords, n_workers=...)
+        reorder_ascets_outputs(ck_base)
+    """
+    for _, r in run_status[run_status['status'] == 'ok'].iterrows():
+        cna = os.path.join(r['sample_dir'], f'copykat_{ref_mode}',
+                           'copykat_CNAmat.tsv.gz')
+        if not os.path.exists(cna):
+            print(f"  [{r['Study']}|{r['A_id']}] no CopyKAT output, skipped")
+            continue
+        barcodes = open(os.path.join(r['sample_dir'], 'barcodes.txt')).read().split()
+        out_seg  = os.path.join(ck_base, r['Study'],
+                                f"{r['Study']}_CNA", f"{r['A_id']}.seg")
+        cnamat_to_seg(cna, barcodes, out_seg, scale=scale)
+        print(f"  [{r['Study']}|{r['A_id']}] wrote {os.path.relpath(out_seg, ck_base)}")
 
 # ==============================================================================
 # 2.  Reorder ASCETS Output into Canonical Arm Order
@@ -346,14 +486,14 @@ def plot_enrichment_heatmap(
 # ==============================================================================
 # 5.  Copy Number Profile Heatmaps
 # ==============================================================================
-# Three heatmap functions visualise per-cell copy number profiles for a single
+# Four heatmap functions visualise per-cell copy number profiles for a single
 # sample.  All share the same core layout logic: cells are rows, genomic
 # positions are columns, and cells are grouped by a biological label with
 # horizontal dividing lines between groups.
 #
-# The same _add_group_dividers() helper is used by all three functions.
+# The same _add_group_dividers() helper is used by 5a–5c.
 #
-# Shared inputs across all three functions:
+# Shared inputs across all functions:
 #   paper      — study identifier (for plot title and file naming)
 #   sample     — sample identifier
 #   cells_path — CSV with columns: cell_name, sample, cell_type
@@ -681,4 +821,120 @@ def plot_arm_level_CN_heatmap_groups(
     ax.set_title(f'{paper}  {sample}', fontsize=20)
     plt.xticks(rotation=90, fontweight='light', fontsize=11)
 
+    return fig
+
+# ==============================================================================
+# 5d.  Arm-Level CNA Heatmap — Primary vs CopyKAT
+# ==============================================================================
+# Two arm-level heatmaps side by side for one tumor, drawn from the ASCETS
+# weighted-average values of the two methods. Same cells in the same order in
+# both panels: non-malignant on top, malignant below, ordered within each group
+# by the primary AS (number of called arms).
+#
+# color_scale:
+#   'matched' (default) both panels share the primary's colour limits and the
+#                       CopyKAT values are multiplied by one factor for display,
+#                       printed in the panel title. Display only — it does not
+#                       enter any reported number.
+#   'common'            shared limits, no rescaling (CopyKAT looks pale, because
+#                       its values are compressed)
+#   'own'               each panel on its own limits
+# The limit is the 99th percentile of |value| among the cells shown.
+#
+# Input:
+#   prim_values_path, ck_values_path — *_weighted_average_segmeans_ordered.txt
+#   prim_calls_path — *_arm_level_calls_ordered.txt, used only for the cell order
+#   cells_path      — cells CSV
+#
+# Output: matplotlib figure
+
+def plot_primary_vs_copykat_heatmap(prim_values_path, ck_values_path,
+                                    prim_calls_path, cells_path, paper, sample,
+                                    color_scale='matched', n_colors=11,
+                                    figsize=(18, 5)):
+    def _read(path):
+        df = pd.read_csv(path, sep='\t', index_col='sample')
+        df.index = df.index.astype(str)
+        return df.drop(['Xp', 'Xq', 'Yp', 'Yq'], axis=1, errors='ignore')
+
+    pv, cv = _read(prim_values_path), _read(ck_values_path)
+    pc     = _read(prim_calls_path)
+
+    cells_df = pd.read_csv(cells_path, encoding='unicode_escape')
+    sc = cells_df[cells_df['sample'].astype(str) == str(sample)].copy()
+    sc['cell_name'] = sc['cell_name'].astype(str)
+    sc = sc[sc['cell_type'].notna() & (sc['cell_type'].astype(str).str.strip() != '')]
+    sc['type'] = np.where(sc['cell_type'].astype(str).str.lower() == 'malignant',
+                          'malignant', 'Non malignant')
+    sc = sc.drop_duplicates('cell_name')
+
+    common = sc['cell_name']
+    for t in (pv, cv, pc):
+        common = common[common.isin(t.index)]
+    sc   = sc[sc['cell_name'].isin(common)]
+    arms = [a for a in ARM_ORDER if a in pv.columns and a in cv.columns and a in pc.columns]
+
+    prim_as = pc.loc[sc['cell_name'], arms].isin(['AMP', 'DEL']).sum(axis=1)
+    sc = sc.assign(AS=prim_as.values).sort_values(
+        ['type', 'AS', 'cell_name'], ascending=[False, True, True])
+    ids     = sc['cell_name'].tolist()
+    n_first = int((sc['type'] == 'Non malignant').sum())
+
+    vals = [pv.loc[ids, arms].astype(float), cv.loc[ids, arms].astype(float)]
+
+    def _limit(m):
+        v   = np.abs(m.to_numpy(float))
+        lim = np.nanpercentile(v, 99) if np.isfinite(v).any() else 1.0
+        return lim if lim > 0 else 1e-6
+
+    lims  = [_limit(v) for v in vals]
+    titles = ['InferCNA', 'CopyKAT']
+    if color_scale == 'own':
+        shown, lim_shown = vals, lims
+    elif color_scale == 'common':
+        shown, lim_shown = vals, [max(lims)] * 2
+    elif color_scale == 'matched':
+        k = lims[0] / lims[1] if lims[1] > 1e-5 else 1.0
+        shown, lim_shown = [vals[0], vals[1] * k], [lims[0]] * 2
+        titles = ['InferCNA', f'CopyKAT (values x{k:.2g}, display only)']
+    else:
+        raise ValueError("color_scale must be 'matched', 'common' or 'own'")
+
+    cmap = mcolors.LinearSegmentedColormap.from_list(
+        'cna_steps', ['blue', 'white', 'red'], N=n_colors)
+
+    fig = plt.figure(figsize=figsize)
+    gs  = fig.add_gridspec(1, 2, wspace=0.32)
+    for k_panel in range(2):
+        ax  = fig.add_subplot(gs[k_panel])
+        cax = ax.inset_axes([1.03, 0.70, 0.035, 0.30])
+        ax.set_facecolor('#d9d9d9')          # NaN cells are left unpainted
+        lim = lim_shown[k_panel]
+        sns.heatmap(shown[k_panel], ax=ax, cbar_ax=cax, cmap=cmap,
+                    vmin=-lim, vmax=lim, yticklabels=False, xticklabels=True,
+                    cbar_kws={'ticks': [-lim, 0, lim], 'label': 'Arm CN'})
+        cax.set_yticklabels([f'{-lim:.2g}', '0', f'{lim:.2g}'])
+        cb = ax.collections[0].colorbar
+        cb.outline.set_visible(True)          # white (0) must stay visible
+        cb.outline.set_linewidth(0.8)
+        cax.tick_params(labelsize=13)
+        cax.yaxis.label.set_size(14)
+
+        if n_first > 0:
+            ax.axhline(n_first, color='black', linewidth=1.5)
+        if k_panel == 0:
+            mids = [n_first / 2.0, n_first + (len(ids) - n_first) / 2.0]
+            keep = [(m, g) for m, g, s in
+                    zip(mids, ['Non malignant', 'malignant'],
+                        [n_first, len(ids) - n_first]) if s > 0]
+            ax.set_yticks([m for m, _ in keep])
+            ax.set_yticklabels([g for _, g in keep], rotation=0, fontsize=15)
+            ax.set_ylabel('Cells CN', fontsize=20)
+        else:
+            ax.set_yticks([]); ax.set_ylabel('')
+        ax.set_xlabel('Chromosome Arm', fontsize=20)
+        ax.set_title(titles[k_panel], fontsize=18)
+        ax.tick_params(axis='x', labelrotation=90, labelsize=7)
+
+    fig.suptitle(f'{paper}  {sample}', fontsize=20, y=1.02)
     return fig
