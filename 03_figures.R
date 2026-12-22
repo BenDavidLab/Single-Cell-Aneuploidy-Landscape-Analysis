@@ -1175,7 +1175,7 @@ plot_AHS_by_cancer_type <- function(metadata, min_tumors = 5) {
     mutate(n_tumors = n(),
            label    = paste0(Cancer_type, " (", n_tumors, ")")) %>%
     ungroup() %>%
-    mutate(label = reorder(label, AHS, FUN = median))
+    mutate(label = reorder(label, -AHS, FUN = mean, na.rm = TRUE))
   
   ggplot(d, aes(x = label, y = AHS)) +
     geom_boxplot(outlier.shape = NA, fill = "gray85") +
