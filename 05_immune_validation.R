@@ -3224,7 +3224,7 @@ TCELL_DIR   <- "T_cells/T_cell_Exhaustion_Analysis_filtered_noSmartseq2_res0.5/"
 MAX_OTHER_PCT               <- 40
 MIN_SAMPLES_PER_CANCER_TYPE <- 10
 FS                          <- 1.1   # font scale: every text size (guy_graph theme, legends, labels) is multiplied by this
-XS                          <- 0.8   # extra factor for the text of the spatial (Xenium) panels, which sit three across in Figure 5
+XS                          <- 0.8   # extra factor for the text of the spatial (Xenium) panels, which sit three across in Figure 6
 XEN2_YLAB_W                 <- 1.6   # y-label column (inches) of the two-row spatial panels, so their axes match
 MIN_PER_TYPE_CENTERING      <- 3     # the within-type CS ratio plots
 PNG_DPI                     <- 600

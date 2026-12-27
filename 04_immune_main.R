@@ -5,7 +5,7 @@
 # 2. Macrophages: Harmony by study, clustering, M1-like / M2-like-TAM labels vs AS
 # 3. CXCL9+ / SPP1+ macrophages and the CXCL9:SPP1 ratio vs AS (Bill et al. 2023)
 # 4. T-cell states vs AS
-# 5. Figure 5 and Immune Supp 1-3, 5 (Supp 4: 05_immune_validation.R;
+# 5. Figure 5, Figure 6 A-D and Immune Supp 1-3, 5 (Supp 4: 05_immune_validation.R;
 #    spatial panels from the tables of 06_xenium_spatial)
 #
 # Each section is self-contained and reads the outputs of the sections before it.
@@ -2953,7 +2953,7 @@ TCELL_DIR   <- "T_cells/T_cell_Exhaustion_Analysis_filtered_noSmartseq2_res0.5/"
 MAX_OTHER_PCT               <- 40
 MIN_SAMPLES_PER_CANCER_TYPE <- 10
 FS                          <- 1.1   # font scale: every text size (guy_graph theme, legends, labels) is multiplied by this
-XS                          <- 0.8   # extra factor for the text of the spatial (Xenium) panels, which sit three across in Figure 5
+XS                          <- 0.8   # extra factor for the text of the spatial (Xenium) panels, which sit three across in Figure 6
 XEN2_YLAB_W                 <- 1.6   # y-label column (inches) of the two-row spatial panels, so their axes match
 MIN_PER_TYPE_CENTERING      <- 3     # the within-type CS ratio plots
 PNG_DPI                     <- 600
@@ -3434,7 +3434,8 @@ xen_dots <- function(df, xlim, xlab, ref = 0, log = FALSE, cols, breaks = NULL, 
 xen_palette <- function(groups, focus, control = character(0))
   setNames(ifelse(groups %in% focus, xen_cols[["focus"]], ifelse(groups %in% control, xen_cols[["control"]], xen_cols[["other"]])), groups)
 
-CELL_TYPES5 <- c("Macrophages", "T cells", "B cells", "Fibroblasts", "Endothelial")
+CELL_TYPES5  <- c("Macrophages", "T cells", "B cells", "Fibroblasts", "Endothelial")   # names in the figure_data tables
+CELL_LABELS5 <- sub("^T cells$", "T/NK cells", CELL_TYPES5)                             # names on the figures
 END_LM <- c("least", "most")   # direction labels above the axis ends (the axis title says "aneuploid")
 END_LS <- c("less", "more")
 ARR_LS <- "\u2190 LESS   MORE aneuploid \u2192\n"
@@ -3489,13 +3490,13 @@ YL_MAC  <- "Spearman rho, Macrophages\nvs Malignant-Cell Aneuploidy Score"
 sh <- read.csv(paste0(XEN, "3_fig1_share_by_quarter_per_patient.csv"), stringsAsFactors = FALSE) %>% filter(version == "strict") %>%
   filter(cell_type %in% CELL_TYPES5) %>%                                               # Other myeloid and Pericytes not shown
   select(slide, quarter, cell_type, share_fraction) %>% pivot_wider(names_from = quarter, values_from = share_fraction) %>%
-  transmute(slide, group = factor(cell_type, levels = CELL_TYPES5), value = 100 * (Q4 - Q1))
+  transmute(slide, group = factor(cell_type, levels = CELL_TYPES5, labels = CELL_LABELS5), value = 100 * (Q4 - Q1))
 rr  <- read.csv(paste0(XEN, "3_fig3_adjusted_rate_ratio_per_patient.csv"), stringsAsFactors = FALSE) %>%
-  filter(cell_type %in% CELL_TYPES5) %>% transmute(slide, group = factor(cell_type, levels = CELL_TYPES5), value = rate_ratio)
+  filter(cell_type %in% CELL_TYPES5) %>% transmute(slide, group = factor(cell_type, levels = CELL_TYPES5, labels = CELL_LABELS5), value = rate_ratio)
 nb  <- read.csv(paste0(XEN, "3_fig4_nearby_percentile_per_patient.csv"), stringsAsFactors = FALSE) %>%
-  filter(cell_type %in% CELL_TYPES5) %>% transmute(slide, group = factor(cell_type, levels = CELL_TYPES5), value = difference_points)
+  filter(cell_type %in% CELL_TYPES5) %>% transmute(slide, group = factor(cell_type, levels = CELL_TYPES5, labels = CELL_LABELS5), value = difference_points)
 adj <- read.csv(paste0(XEN, "3_fig6_adjusted_percentile_per_patient.csv"), stringsAsFactors = FALSE) %>%
-  filter(cell_type %in% CELL_TYPES5) %>% transmute(slide, group = factor(cell_type, levels = CELL_TYPES5), value = adjusted_difference_points)
+  filter(cell_type %in% CELL_TYPES5) %>% transmute(slide, group = factor(cell_type, levels = CELL_TYPES5, labels = CELL_LABELS5), value = adjusted_difference_points)
 G_ST <- c("TAM/M2-like", "M1-like"); G_CS <- c("SPP1+", "CXCL9+")   # "All macrophages" is the Macrophages row of the cell-type panels
 stt <- read.csv(paste0(XEN, "4_fig1_fig2_states_per_patient.csv"), stringsAsFactors = FALSE) %>% filter(version == "strict") %>%
   mutate(group = ifelse(group == "mac-M1-CCL", "M1-like", group)) %>% filter(group %in% G_ST) %>%
@@ -3504,10 +3505,10 @@ csg <- read.csv(paste0(XEN, "6_fig1_groups_per_patient.csv"), stringsAsFactors =
   filter(group %in% c("CS-low", "CS-high")) %>%                      # CS-low shown as SPP1+, CS-high as CXCL9+
   mutate(group = factor(c("CS-low" = "SPP1+", "CS-high" = "CXCL9+")[group], levels = G_CS))
 
-pal5 <- xen_palette(CELL_TYPES5, "Macrophages")   # T cells in the same light grey as the other cell types
+pal5 <- xen_palette(CELL_LABELS5, "Macrophages")   # T/NK cells in the same light grey as the other cell types
 palS <- xen_palette(G_ST, G_ST[1], G_ST[2]); palC <- xen_palette(G_CS, G_CS[1], G_CS[2])
-XL_SHARE <- "Change in share near most vs least\naneuploid cancer cells (percentage points)"
-XL_RR    <- "Adjusted rate ratio, most vs least\naneuploid quarter (1 = no difference)"
+XL_SHARE <- "Change in fraction near most vs least\naneuploid cancer cells (percentage points)"
+XL_RR    <- "Adjusted rate ratio, most vs least\naneuploid quartile (1 = no difference)"
 XL_PCT   <- "Difference in aneuploidy percentile\nof nearby cancer cells"
 XL_PCTA  <- "Adjusted difference in aneuploidy\npercentile of nearby cancer cells"
 XL_PCTM  <- "Difference in aneuploidy percentile of nearby\ncancer cells vs non-macrophage cells"
@@ -3533,13 +3534,18 @@ add_panel(FG, "C", "lm_immune_pseudobulk_AS",     p_lm_bar(paste0(LM_ORIG_DIR, "
 add_panel(FG, "D", "lm_immune_malignant_AS",      p_lm_bar(paste0(LM_ORIG_DIR, "05a_immune_lm_malignant_AS.csv"), YT_MAL), SZ$lm[1], SZ$lm[2])
 add_panel(FG, "E", "M1_M2_high_vs_low",           p_subtype_violin(ORIG, legend = FALSE), SZ$vio_nl[1], SZ$vio_nl[2])
 add_panel(FG, "F", "CXCL9_SPP1_high_vs_low",      p_cs_violin(ORIG), SZ$vio[1], SZ$vio[2])
-add_panel(FG, "G", "xenium_P49_field",            p_field(), SZ$field[1], SZ$field[2])
-add_panel(FG, "H", "xenium_share_by_cell_type",   xen_dots(sh, c(-15, 15), XL_SHARE, cols = pal5, tag = "5H"), SZ$xen5[1], SZ$xen5[2])
-add_panel(FG, "I", "xenium_share_TAM_M2_vs_M1",   xen_dots(stt %>% transmute(group, value = change_in_share_points), c(-20, 20), XL_SHARE, cols = palS, tag = "5I", ylab_w = XEN2_YLAB_W), SZ$xen2[1], SZ$xen2[2])
-add_panel(FG, "J", "xenium_share_SPP1_vs_CXCL9",  xen_dots(csg %>% transmute(group, value = change_in_share_points), c(-15, 15), XL_SHARE, cols = palC, tag = "5J", ylab_w = XEN2_YLAB_W), SZ$xen2[1], SZ$xen2[2])
-# A-F take 75% of the height; the spatial block G-J takes 25%: field | all cell types | macrophage states over CXCL9/SPP1
-save_figure(FG, paste(ROW_AB, cols(c("C", "D"), 10), cols(c("E", "F"), c(9, 11)), colsr(c("G", "H", "I"), XEN_COLS), colsr(c("G", "H", "J"), XEN_COLS), sep = "\n"),
-            heights = c(SZ$comp[2], SZ$lm[2], SZ$vio[2], SZ$xen2[2], SZ$xen2[2]))
+# A-F only; the spatial block moved to Figure 6
+save_figure(FG, paste(ROW_AB, cols(c("C", "D"), 10), cols(c("E", "F"), c(9, 11)), sep = "\n"),
+            heights = c(SZ$comp[2], SZ$lm[2], SZ$vio[2]))
+
+# ---------------------------------------------------------------- Figure 6 A-D: spatial (Xenium)
+FG <- "Figure_6"
+add_panel(FG, "A", "xenium_P49_field",            p_field(), SZ$field[1], SZ$field[2])
+add_panel(FG, "B", "xenium_share_by_cell_type",   xen_dots(sh, c(-15, 15), XL_SHARE, cols = pal5, tag = "6B"), SZ$xen5[1], SZ$xen5[2])
+add_panel(FG, "C", "xenium_share_TAM_M2_vs_M1",   xen_dots(stt %>% transmute(group, value = change_in_share_points), c(-20, 20), XL_SHARE, cols = palS, tag = "6C", ylab_w = XEN2_YLAB_W), SZ$xen2[1], SZ$xen2[2])
+add_panel(FG, "D", "xenium_share_SPP1_vs_CXCL9",  xen_dots(csg %>% transmute(group, value = change_in_share_points), c(-15, 15), XL_SHARE, cols = palC, tag = "6D", ylab_w = XEN2_YLAB_W), SZ$xen2[1], SZ$xen2[2])
+save_figure(FG, paste(colsr(c("A", "B", "C"), XEN_COLS), colsr(c("A", "B", "D"), XEN_COLS), sep = "\n"),
+            heights = c(SZ$xen2[2], SZ$xen2[2]))
 
 # ---------------------------------------------------------------- Immune Supp 1: purity and within-cancer-type correlations
 FG <- "Supp_1"; hb <- bar_h(n_types(d_orig))
@@ -3568,14 +3574,14 @@ add_panel(FG, "F", "CS_ratio_by_cancer_type",    p_cs_within(ORIG), 10, hb)
 save_figure(FG, paste(cols(c("A", "B"), c(9, 11)), cols(c("C", "D"), c(9, 11)), cols(c("E", "#", "F"), c(8, 2, 10)), sep = "\n"),
             heights = c(SZ$stack[2], SZ$stack[2], hb))
 
-# ---------------------------------------------------------------- Immune Supp 5: spatial (Xenium), further analyses (twins of Figure 5 H-J)
+# ---------------------------------------------------------------- Immune Supp 5: spatial (Xenium), further analyses (twins of Figure 6 B-D)
 FG <- "Supp_5"
 add_panel(FG, "A", "xenium_adjusted_rate_ratio",         xen_dots(rr, c(0.5, 2), XL_RR, ref = 1, log = TRUE, cols = pal5, breaks = c(0.5, 0.7, 1, 1.4, 2), tag = "S5A"), SZ$xen5[1], SZ$xen5[2])
 add_panel(FG, "B", "xenium_nearby_percentile",           xen_dots(nb, c(-12, 12), XL_PCT, cols = pal5, tag = "S5B"), SZ$xen5[1], SZ$xen5[2])
 add_panel(FG, "C", "xenium_adjusted_percentile",         xen_dots(adj, c(-6, 6), XL_PCTA, cols = pal5, tag = "S5C"), SZ$xen5[1], SZ$xen5[2])
 add_panel(FG, "D", "xenium_percentile_TAM_M2_vs_M1",     xen_dots(stt %>% transmute(group, value = raw_percentile_difference), c(-15, 15), XL_PCTM, cols = palS, tag = "S5D", ylab_w = XEN2_YLAB_W), SZ$xen2[1], SZ$xen2[2])
 add_panel(FG, "E", "xenium_percentile_SPP1_vs_CXCL9",    xen_dots(csg %>% transmute(group, value = raw_percentile_difference), c(-25, 25), XL_PCTM, cols = palC, tag = "S5E", ylab_w = XEN2_YLAB_W), SZ$xen2[1], SZ$xen2[2])
-# same plot columns as Figure 5 H-J: C beside D over E repeats the H | I / J arrangement
+# same plot columns as Figure 6 B-D: C beside D over E repeats the B | C / D arrangement
 save_figure(FG, paste(colsr(c("#", "A", "B", "#"), c(8, 22, 22, 8)), colsr(c("#", "C", "D", "#"), c(8, 22, 22, 8)),
                       colsr(c("#", "C", "E", "#"), c(8, 22, 22, 8)), sep = "\n"), heights = c(SZ$xen5[2], SZ$xen2[2], SZ$xen2[2]))
 
